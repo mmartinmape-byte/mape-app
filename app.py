@@ -567,6 +567,17 @@ def init_db():
         except Exception:
             conn.rollback()
 
+        # Migración: columna ref en la cuenta corriente. La usa la app de ventas para sincronizar:
+        # 'ventas-rec-N' = mercadería recibida en el depósito, 'ventas-mov-N' = movimiento cargado en ventas.
+        try:
+            if pg:
+                cur.execute("ALTER TABLE mape_account ADD COLUMN IF NOT EXISTS ref TEXT")
+            else:
+                cur.execute("ALTER TABLE mape_account ADD COLUMN ref TEXT")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
         # Tabla de configuración (clave/valor): guarda el finde objetivo, etc.
         try:
             cur.execute("CREATE TABLE IF NOT EXISTS mape_settings (clave TEXT PRIMARY KEY, valor TEXT)")
@@ -704,13 +715,33 @@ def get_account():
 def create_account():
     d = request.json
     ph = '%s' if USE_PG else '?'
-    rid = q(f"INSERT INTO mape_account (fecha,detalle,debita,acredita) VALUES ({ph},{ph},{ph},{ph}) {'RETURNING id' if USE_PG else ''}",
-            (d['fecha'], d['detalle'], d.get('debita'), d.get('acredita')), fetch='id')
+    ref = (d.get('ref') or '').strip() or None
+    if ref:
+        # La app de ventas puede reintentar: si ya existe un movimiento con esa referencia, no se duplica.
+        ya = q(f"SELECT * FROM mape_account WHERE ref={ph}", (ref,), fetch='one')
+        if ya:
+            return jsonify(ya)
+    rid = q(f"INSERT INTO mape_account (fecha,detalle,debita,acredita,ref) VALUES ({ph},{ph},{ph},{ph},{ph}) {'RETURNING id' if USE_PG else ''}",
+            (d['fecha'], d['detalle'], d.get('debita'), d.get('acredita'), ref), fetch='id')
     return jsonify(q(f"SELECT * FROM mape_account WHERE id={ph}", (rid,), fetch='one'))
+
+@app.route('/api/account/<int:aid>', methods=['PUT'])
+def update_account(aid):
+    d = request.json or {}
+    ph = '%s' if USE_PG else '?'
+    if not q(f"SELECT id FROM mape_account WHERE id={ph}", (aid,), fetch='one'):
+        return jsonify({'error': 'No encontrado'}), 404
+    run(f"UPDATE mape_account SET fecha={ph}, detalle={ph}, debita={ph}, acredita={ph} WHERE id={ph}",
+        (d['fecha'], d['detalle'], d.get('debita'), d.get('acredita'), aid))
+    return jsonify(q(f"SELECT * FROM mape_account WHERE id={ph}", (aid,), fetch='one'))
 
 @app.route('/api/account/<int:aid>', methods=['DELETE'])
 def delete_account(aid):
     ph = '%s' if USE_PG else '?'
+    fila = q(f"SELECT ref FROM mape_account WHERE id={ph}", (aid,), fetch='one')
+    if fila and (fila.get('ref') or '').startswith('ventas-rec-') and request.args.get('desde') != 'ventas':
+        return jsonify({'error': 'Esta entrega la sumó la app de ventas cuando el depósito recibió la mercadería. '
+                                 'Se corrige desde ahí (anulando la recepción o corrigiendo los precios del remito).'}), 400
     run(f"DELETE FROM mape_account WHERE id={ph}", (aid,))
     return jsonify({'ok': True})
 
@@ -791,9 +822,8 @@ def register_remito():
             run(f"UPDATE mape_orders SET entregado={ph}, pendiente={ph}, fabricar={ph} WHERE id={ph}",
                 (new_entregado, new_pendiente, new_fabricar, oid))
 
-    if monto > 0:
-        q(f"INSERT INTO mape_account (fecha,detalle,acredita) VALUES ({ph},{ph},{ph}) {'RETURNING id' if USE_PG else ''}",
-          (fecha, detalle, monto), fetch='id')
+    # El importe ya no se suma acá a la cuenta corriente: lo suma la app de ventas cuando el
+    # depósito confirma que llegó la mercadería, y se copia solo a esta cuenta.
 
     return jsonify({'ok': True, 'remito_id': remito_id})
 
