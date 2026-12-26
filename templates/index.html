@@ -236,7 +236,12 @@
           <div class="mb-3">
             <label class="block text-sm font-medium text-gray-700 mb-1">Monto Total del Remito ($)</label>
             <input type="number" id="r-monto" min="0" step="0.01" placeholder="0.00">
-            <p class="text-xs text-gray-400 mt-1">💡 Se calcula automáticamente al seleccionar items (precio del pedido). Queda en el remito impreso; a la cuenta corriente lo suma la app de ventas cuando el depósito recibe la mercadería.</p>
+            <p class="text-xs text-gray-400 mt-1">💡 Se calcula automáticamente al seleccionar items (precio del pedido). El remito se crea solo en la app de ventas; a la cuenta corriente se suma una sola vez, cuando el depósito confirma lo que llegó.</p>
+          </div>
+          <div class="mb-3" id="r-deposito-caja" style="display:none">
+            <label class="block text-sm font-medium text-gray-700 mb-1" for="r-deposito">¿El depósito ya hizo este remito en la app de ventas? <span class="text-red-500">*</span></label>
+            <select id="r-deposito" onchange="mostrarRemitoDeposito()"></select>
+            <div id="r-deposito-detalle" class="text-xs text-gray-500 mt-1"></div>
           </div>
           <div class="mb-4">
             <label class="block text-sm font-medium text-gray-700 mb-1">Notas</label>
@@ -266,11 +271,12 @@
               <th class="text-center p-3 text-gray-600">Productos</th>
               <th class="text-center p-3 text-gray-600">Cajas</th>
               <th class="text-right p-3 text-gray-600">Monto</th>
+              <th class="text-left p-3 text-gray-600">Depósito</th>
               <th class="text-left p-3 text-gray-600">Notas</th>
               <th class="text-center p-3 text-gray-600">Detalle</th>
             </tr>
           </thead>
-          <tbody id="tabla-remitos"><tr><td colspan="7" class="p-8 text-center text-gray-400">Cargando...</td></tr></tbody>
+          <tbody id="tabla-remitos"><tr><td colspan="8" class="p-8 text-center text-gray-400">Cargando...</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -1099,6 +1105,23 @@ function renderRemito() {
   Object.keys(remitoItems).forEach(k => delete remitoItems[k]);
   window._remitoPend = orders.filter(o => o.pendiente > 0);
   renderRemitoItems();
+  cargarRemitosDeposito();
+}
+
+// Remitos que el depósito ya hizo en la app de ventas y todavía no se vincularon con uno de acá.
+let ventasRemitos = {sueltos: [], estados: {}};
+const escV = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+async function cargarRemitosDeposito() {
+  try { ventasRemitos = await api('GET', '/api/ventas-remitos'); } catch (e) { return; }
+  const sueltos = ventasRemitos.sueltos || [];
+  document.getElementById('r-deposito-caja').style.display = sueltos.length ? '' : 'none';
+  document.getElementById('r-deposito').innerHTML = '<option value="">Elegí una opción…</option><option value="nuevo">No, es un remito nuevo</option>' +
+    sueltos.map(r => `<option value="${Number(r.id)}">Sí, es el ${escV(r.nombre)} · ${fmtFecha(r.fecha)} · ${Number(r.unidades)} u.</option>`).join('');
+  mostrarRemitoDeposito();
+}
+function mostrarRemitoDeposito() {
+  const r = (ventasRemitos.sueltos || []).find(x => x.id === Number(document.getElementById('r-deposito').value));
+  document.getElementById('r-deposito-detalle').innerHTML = r ? r.items.map(i => `${Number(i.cantidad)} × ${escV(i.descripcion)}`).join('<br>') : '';
 }
 
 function renderRemitoItems() {
@@ -1162,6 +1185,8 @@ async function guardarRemito() {
   const notas = document.getElementById('r-notas').value.trim();
   if (!fecha) { alert('Ingresá la fecha del remito.'); return; }
   if (!Object.keys(remitoItems).length) { alert('Seleccioná al menos un item.'); return; }
+  const deposito = document.getElementById('r-deposito').value;
+  if ((ventasRemitos.sueltos || []).length && !deposito) { alert('Indicá si el depósito ya hizo este remito en la app de ventas.'); return; }
 
   const btn = document.getElementById('btn-guardar-remito');
   btn.disabled = true; btn.textContent = 'Registrando...';
@@ -1172,9 +1197,10 @@ async function guardarRemito() {
 
   try {
     const res = await api('POST', '/api/remito', {
-      fecha, monto, numero, notas, detalle,
+      fecha, monto, numero, notas, detalle, vincularA: Number(deposito) || null,
       items: Object.entries(remitoItems).map(([id,qty]) => ({orderId:parseInt(id),cantidad:qty}))
     });
+    if (res.error) { alert(res.error); cargarRemitosDeposito(); return; }
     orders = await api('GET','/api/orders');
     account = await api('GET','/api/account');
     // Imprimir el detalle del remito recién registrado
@@ -1235,17 +1261,31 @@ function imprimirRemito(r) {
     ${r.notas ? `<div class="notas"><strong>Notas:</strong> ${r.notas}</div>` : ''}
     </body></html>`;
   const w = window.open('', '_blank');
+  if (!w) { alert('El remito quedó guardado, pero el navegador bloqueó la ventana para imprimir. Lo podés imprimir desde "Remitos".'); return; }
   w.document.write(html);
   w.document.close();
+}
+
+// Qué pasó con el remito en el depósito, según la app de ventas
+function estadoDeposito(r, estados) {
+  if (!r.para_ventas) return '<span class="text-gray-400">Anterior</span>';
+  const e = estados[r.id];
+  if (!e) return '<span class="text-gray-500">Enviando a ventas…</span>';
+  const vinculo = e.nombre ? `<div class="text-gray-400">${escV(e.nombre)}</div>` : '';
+  if (e.estado === 'recibido') return `<span class="text-green-700 font-medium">Recibido completo</span>${vinculo}`;
+  if (e.estado === 'parcial') return `<span class="text-red-700 font-medium">Llegaron ${Number(e.recibidas)} de ${Number(e.unidades)}</span>
+    <div class="text-gray-500">Falta: ${(e.faltan || []).map(i => `${Number(i.cantidad)} × ${escV(i.descripcion)}`).join(', ')}</div>${vinculo}`;
+  if (e.estado === 'anulado' || e.estado === 'eliminado') return `<span class="text-red-700">${e.estado === 'anulado' ? 'Anulado' : 'Eliminado'} en ventas</span>${vinculo}`;
+  return `<span class="text-gray-700">Esperando al depósito</span>${vinculo}`;
 }
 
 // Lista de remitos registrados
 async function renderRemitos() {
   const tbody = document.getElementById('tabla-remitos');
-  tbody.innerHTML = '<tr><td colspan="7" class="p-8 text-center text-gray-400">Cargando...</td></tr>';
-  const remitos = await api('GET', '/api/remitos');
+  tbody.innerHTML = '<tr><td colspan="8" class="p-8 text-center text-gray-400">Cargando...</td></tr>';
+  const [remitos, ventas] = await Promise.all([api('GET', '/api/remitos'), api('GET', '/api/ventas-remitos').catch(() => ({estados: {}}))]);
   if (!remitos.length) {
-    tbody.innerHTML = '<tr><td colspan="7" class="p-8 text-center text-gray-400">Todavía no hay remitos registrados.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" class="p-8 text-center text-gray-400">Todavía no hay remitos registrados.</td></tr>';
     return;
   }
   tbody.innerHTML = remitos.map(r => `
@@ -1255,6 +1295,7 @@ async function renderRemitos() {
       <td class="p-3 text-center">${r.items}</td>
       <td class="p-3 text-center">${r.total_cajas}</td>
       <td class="p-3 text-right">${r.monto ? fmt(r.monto) : '-'}</td>
+      <td class="p-3 text-xs">${estadoDeposito(r, ventas.estados || {})}</td>
       <td class="p-3 text-gray-500 text-xs">${r.notas || ''}</td>
       <td class="p-3 text-center">
         <button class="btn btn-sm" style="background:#2563eb;color:#fff;padding:4px 10px;border-radius:6px;font-size:0.8rem" onclick="verRemito(${r.id})">🖨 Detalle</button>

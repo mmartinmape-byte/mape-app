@@ -1,6 +1,6 @@
 from flask import Flask, request, jsonify, render_template
 from decimal import Decimal
-import os, json
+import os, json, threading, urllib.request
 
 app = Flask(__name__)
 
@@ -578,6 +578,15 @@ def init_db():
         except Exception:
             conn.rollback()
 
+        # Remitos que tiene que levantar la app de ventas (los anteriores a esta conexión quedan en 0: ya están en la
+        # cuenta corriente). vincular_a = remito que el depósito ya había hecho en ventas para la misma entrega.
+        for col in ('para_ventas INTEGER DEFAULT 0', 'vincular_a INTEGER'):
+            try:
+                cur.execute(f"ALTER TABLE mape_remitos ADD COLUMN {'IF NOT EXISTS ' if pg else ''}{col}")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+
         # Tabla de configuración (clave/valor): guarda el finde objetivo, etc.
         try:
             cur.execute("CREATE TABLE IF NOT EXISTS mape_settings (clave TEXT PRIMARY KEY, valor TEXT)")
@@ -782,6 +791,60 @@ def resumen_productos():
     return jsonify(rows)
 
 
+# ── Conexión con la app de ventas: el remito se carga acá y allá se crea solo ──
+VENTAS_URL = os.environ.get('VENTAS_URL', 'https://ventas-app-bhd-production.up.railway.app')
+
+def avisar_a_ventas():
+    """Le avisa a la app de ventas que hay un remito nuevo. No lleva datos: ella los viene a buscar.
+    Si no responde no pasa nada, igual revisa sola cada pocos minutos."""
+    if not USE_PG and 'VENTAS_URL' not in os.environ:  # pruebas en la PC: no molestar a la app real
+        return
+    def correr():
+        try:
+            urllib.request.urlopen(urllib.request.Request(VENTAS_URL + '/webhooks/mape', data=b'', method='POST'), timeout=10).close()
+        except Exception as e:
+            print(f'No se pudo avisar a la app de ventas ({type(e).__name__})')
+    threading.Thread(target=correr, daemon=True).start()
+
+def leer_ventas():
+    """Lo último que informó la app de ventas: remitos del depósito sin vincular y estado de los de acá."""
+    ph = '%s' if USE_PG else '?'
+    fila = q(f"SELECT valor FROM mape_settings WHERE clave={ph}", ('ventas_remitos',), fetch='one')
+    try:
+        d = json.loads(fila['valor']) if fila else {}
+    except (TypeError, ValueError):
+        d = {}
+    return {'sueltos': d.get('sueltos') or [], 'estados': d.get('estados') or {}}
+
+@app.route('/api/ventas-remitos', methods=['GET'])
+def get_ventas_remitos():
+    d = leer_ventas()
+    # Lo que se vinculó recién acá todavía puede figurar como suelto hasta que ventas lo lea.
+    usados = {r['vincular_a'] for r in q("SELECT vincular_a FROM mape_remitos WHERE vincular_a IS NOT NULL")}
+    d['sueltos'] = [r for r in d['sueltos'] if r.get('id') not in usados]
+    return jsonify(d)
+
+@app.route('/api/ventas-remitos', methods=['PUT'])
+def put_ventas_remitos():
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d.get('sueltos'), list) or not isinstance(d.get('estados'), dict):
+        return jsonify({'error': 'Datos inválidos'}), 400
+    ph = '%s' if USE_PG else '?'
+    run(f"INSERT INTO mape_settings (clave,valor) VALUES ({ph},{ph}) ON CONFLICT (clave) DO UPDATE SET valor=excluded.valor",
+        ('ventas_remitos', json.dumps({'sueltos': d['sueltos'], 'estados': d['estados']}, ensure_ascii=False)))
+    return jsonify({'ok': True})
+
+@app.route('/api/remitos-para-ventas', methods=['GET'])
+def get_remitos_para_ventas():
+    remitos = q("SELECT id,numero,fecha,monto,notas,vincular_a FROM mape_remitos WHERE para_ventas=1 ORDER BY id")
+    por_id = {r['id']: r for r in remitos}
+    for r in remitos:
+        r['items'] = []
+    for i in q("SELECT i.id,i.remito_id,i.producto,i.cantidad,i.precio FROM mape_remito_items i "
+               "JOIN mape_remitos r ON r.id=i.remito_id WHERE r.para_ventas=1 ORDER BY i.id"):
+        por_id[i.pop('remito_id')]['items'].append(i)
+    return jsonify(remitos)
+
 # Remito (composite)
 @app.route('/api/remito', methods=['POST'])
 def register_remito():
@@ -792,7 +855,15 @@ def register_remito():
     monto = d.get('monto', 0)
     numero = d.get('numero', '')
     notas  = d.get('notas', '')
-    detalle = d.get('detalle', f"Entrega {fecha}")
+    vincular_a = int(d['vincularA']) if str(d.get('vincularA') or '').isdigit() else None
+    if vincular_a and q(f"SELECT id FROM mape_remitos WHERE vincular_a={ph}", (vincular_a,), fetch='one'):
+        return jsonify({'error': 'Ese remito del depósito ya está vinculado a otro remito.'}), 400
+
+    # Un remito repetido (doble carga) no tiene nada pendiente para entregar: no se guarda.
+    pendientes = {r['id']: r['pendiente'] or 0 for r in q('SELECT id,pendiente FROM mape_orders')}
+    items = [i for i in items if min(i['cantidad'], pendientes.get(i['orderId'], 0)) > 0]
+    if not items:
+        return jsonify({'error': 'Esos pedidos ya no tienen nada pendiente. Fijate en "Remitos" si ya lo habías cargado.'}), 400
 
     # Cabecera del remito (para poder reimprimirlo/descargarlo después)
     remito_id = q(
@@ -824,6 +895,9 @@ def register_remito():
 
     # El importe ya no se suma acá a la cuenta corriente: lo suma la app de ventas cuando el
     # depósito confirma que llegó la mercadería, y se copia solo a esta cuenta.
+    # Recién ahora, con todos los productos guardados, queda a la vista de la app de ventas.
+    run(f"UPDATE mape_remitos SET para_ventas=1, vincular_a={ph} WHERE id={ph}", (vincular_a, remito_id))
+    avisar_a_ventas()
 
     return jsonify({'ok': True, 'remito_id': remito_id})
 
@@ -832,12 +906,12 @@ def register_remito():
 @app.route('/api/remitos', methods=['GET'])
 def get_remitos():
     return jsonify(q("""
-        SELECT r.id, r.numero, r.fecha, r.monto, r.notas, r.created_at,
+        SELECT r.id, r.numero, r.fecha, r.monto, r.notas, r.created_at, r.para_ventas,
                COUNT(i.id) AS items,
                COALESCE(SUM(i.cantidad), 0) AS total_cajas
         FROM mape_remitos r
         LEFT JOIN mape_remito_items i ON i.remito_id = r.id
-        GROUP BY r.id, r.numero, r.fecha, r.monto, r.notas, r.created_at
+        GROUP BY r.id, r.numero, r.fecha, r.monto, r.notas, r.created_at, r.para_ventas
         ORDER BY r.id DESC
     """))
 
