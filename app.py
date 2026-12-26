@@ -587,6 +587,14 @@ def init_db():
             except Exception:
                 conn.rollback()
 
+        # Remito cargado el 26/12/2026 minutos antes de publicar esta conexión: también tiene que pasar a ventas.
+        # Se puede repetir en cada arranque: ventas trae cada remito una sola vez.
+        try:
+            cur.execute("UPDATE mape_remitos SET para_ventas=1 WHERE id=20 AND numero='34130' AND fecha='2026-12-22' AND para_ventas=0")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
         # Tabla de configuración (clave/valor): guarda el finde objetivo, etc.
         try:
             cur.execute("CREATE TABLE IF NOT EXISTS mape_settings (clave TEXT PRIMARY KEY, valor TEXT)")
